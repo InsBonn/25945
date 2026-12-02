@@ -11,4 +11,4 @@ client: client.c
 	$(CC) $(CFLAGS) -o client client.c $(LDFLAGS)
 
 clean:
-	rm -f server client
+	rm -f server client my_socket *.o
