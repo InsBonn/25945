@@ -55,6 +55,7 @@ struct client {
     int fd;                     /* дескриптор; -1 - слот свободен          */
     int id;                     /* номер: 1, 2, 3... по порядку подключения */
     unsigned long converted;    /* сколько символов реально сменили регистр */
+    struct timespec conv_begin; /* когда начался перевод (первая замена)   */
     struct timespec conv_time;  /* время последнего перевода               */
     int has_conv_time;          /* 1 - была хотя бы одна замена регистра   */
     int at_line_start;          /* последний выведенный символ - '\n'?     */
@@ -150,6 +151,8 @@ static void print_clock_at(const struct timespec *ts) {
  * ([ЧЧ:ММ:СС.ммм] [Client N] ...) - чтобы в общем выводе было видно,
  * от какого клиента пришёл текст.
  * --------------------------------------------------------------------------*/
+static void mark_conversion(struct client *cl);   /* определение ниже */
+
 static void print_chunk(struct client *cl, const char *buf, ssize_t n) {
     for (ssize_t k = 0; k < n; k++) {
         char u = (char)toupper((unsigned char)buf[k]);
@@ -162,14 +165,34 @@ static void print_chunk(struct client *cl, const char *buf, ssize_t n) {
         }
 
         if (u != buf[k]) {          /* была строчная буква - регистр сменился */
-            cl->converted++;
-            clock_gettime(CLOCK_REALTIME, &cl->conv_time);
-            cl->has_conv_time = 1;
+            mark_conversion(cl);
         }
 
         putchar(u);
         cl->at_line_start = (u == '\n');
     }
+}
+
+/* ----------------------------------------------------------------------------
+ * Отметить перевод: запоминаем начало (первая замена) и конец (последняя).
+ * По ним считается длительность перевода.
+ * --------------------------------------------------------------------------*/
+static void mark_conversion(struct client *cl) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (!cl->has_conv_time) {
+        cl->conv_begin = now;
+        cl->has_conv_time = 1;
+    }
+    cl->conv_time = now;
+    cl->converted++;
+}
+
+/* Длительность перевода в микросекундах: от conv_begin до conv_time */
+static long conv_duration_us(const struct client *cl) {
+    long us = (cl->conv_time.tv_sec - cl->conv_begin.tv_sec) * 1000000L
+            + (cl->conv_time.tv_nsec - cl->conv_begin.tv_nsec) / 1000L;
+    return (us < 0) ? 0 : us;
 }
 
 /* ----------------------------------------------------------------------------
@@ -196,6 +219,9 @@ static void report(struct client *cl) {
         }
         printf("[Client %d] время перевода: ", cl->id);
         print_clock_at(ts);
+        if (cl->has_conv_time) {
+            printf(" (занял %ld мкс)", conv_duration_us(cl));
+        }
         printf("\n");
     } else {
         printf("[Client %d] переведено в верхний регистр: %lu символов\n",

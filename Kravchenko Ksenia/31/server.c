@@ -37,6 +37,7 @@ typedef struct {
     size_t buf_len;               /* сколько байт уже накоплено         */
     int id;                       /* номер: 1, 2, 3... по порядку подключения */
     unsigned long converted;      /* сколько символов реально сменили регистр */
+    struct timespec conv_begin;   /* когда начался перевод (первая замена) */
     struct timespec conv_time;    /* когда произошёл последний перевод  */
     int has_conv_time;            /* 1 - была хотя бы одна замена регистра */
 } Client;
@@ -90,6 +91,27 @@ static int print_upper(const char *s, size_t len, Client *cl) {
 }
 
 /* ----------------------------------------------------------------------------
+ * Отметить, что произошёл перевод: запоминаем начало (первая замена)
+ * и конец (последняя замена). По ним считается длительность перевода.
+ * --------------------------------------------------------------------------*/
+static void mark_conversion(Client *cl) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (!cl->has_conv_time) {
+        cl->conv_begin = now;
+        cl->has_conv_time = 1;
+    }
+    cl->conv_time = now;
+}
+
+/* Длительность перевода: от conv_begin до conv_time, в микросекундах */
+static long conv_duration_us(const Client *cl) {
+    long us = (cl->conv_time.tv_sec - cl->conv_begin.tv_sec) * 1000000L
+            + (cl->conv_time.tv_nsec - cl->conv_begin.tv_nsec) / 1000L;
+    return (us < 0) ? 0 : us;
+}
+
+/* ----------------------------------------------------------------------------
  * Итоговый отчёт по клиенту перед закрытием его соединения:
  *   клиент 1 - сколько символов переведено в верхний регистр;
  *   клиент 2 - время перевода;
@@ -101,7 +123,8 @@ static void print_report(Client *cl) {
     print_time();
 
     if (cl->id == 2) {
-        /* Клиент 2: время перевода. Если замен не было - берём текущее время */
+        /* Клиент 2: время перевода (момент) и его длительность.
+           Если замен не было - берём текущее время */
         const struct timespec *ts = &cl->conv_time;
         if (!cl->has_conv_time) {
             clock_gettime(CLOCK_REALTIME, &now);
@@ -109,6 +132,9 @@ static void print_report(Client *cl) {
         }
         printf("[Client %d] время перевода: ", cl->id);
         print_clock_at(ts);
+        if (cl->has_conv_time) {
+            printf(" (занял %ld мкс)", conv_duration_us(cl));
+        }
         printf("\n");
     } else {
         /* Клиент 1 (и все остальные): количество переведённых символов */
@@ -206,8 +232,7 @@ int main(void) {
                 print_time();
                 printf("[Client %d] ", clients[i].id);
                 if (print_upper(clients[i].buffer, clients[i].buf_len, &clients[i])) {
-                    clock_gettime(CLOCK_REALTIME, &clients[i].conv_time);
-                    clients[i].has_conv_time = 1;
+                    mark_conversion(&clients[i]);
                 }
                 putchar('\n');
                 clients[i].buf_len = 0;
@@ -233,8 +258,7 @@ int main(void) {
                     print_time();
                     printf("[Client %d] ", clients[i].id);
                     if (print_upper(line_start, line_len, &clients[i])) {
-                        clock_gettime(CLOCK_REALTIME, &clients[i].conv_time);
-                        clients[i].has_conv_time = 1;
+                        mark_conversion(&clients[i]);
                     }
 
                     /* Сдвигаем остаток буфера в начало (memmove корректен
@@ -251,8 +275,7 @@ int main(void) {
                     print_time();
                     printf("[Client %d] ", clients[i].id);
                     if (print_upper(clients[i].buffer, clients[i].buf_len, &clients[i])) {
-                        clock_gettime(CLOCK_REALTIME, &clients[i].conv_time);
-                        clients[i].has_conv_time = 1;
+                        mark_conversion(&clients[i]);
                     }
                     putchar('\n');
                 }
