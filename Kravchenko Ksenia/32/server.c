@@ -1,63 +1,124 @@
 /* ============================================================================
- * Лабораторная работа №32. Асинхронный ввод-вывод.
+ * Лабораторная работа №32. Асинхронный ввод-вывод (при использовании сигналов).
  * ----------------------------------------------------------------------------
- * Задание: реализовать задачу 31 (несколько клиентов через Unix domain socket),
- * но вместо select(2)/poll(2) использовать асинхронный ввод-вывод. Взят
- * POSIX AIO: aio_read(3) запускает чтение и сразу возвращает управление,
- * результат забирается через aio_error/aio_return. Ждать готовности
- * дескрипторов не нужно - процесс сам опрашивает состояние операций.
+ * Задание: то же, что в задаче 31 (несколько клиентов через Unix domain
+ * socket), но вместо select(2)/poll(2) - асинхронный ввод-вывод на сигналах.
+ *
+ * Как это работает:
+ *   1) Сокет переводится в асинхронный режим: процесс назначается
+ *      "владельцем" сокета (fcntl F_SETOWN), и ядро само присылает
+ *      процессу сигнал SIGIO (= SIGPOLL), когда на сокете появляются
+ *      данные или он закрывается.
+ *   2) На illumos/Solaris события STREAMS включаются через
+ *      ioctl(fd, I_SETSIG, S_INPUT | S_RDNORM | S_HANGUP).
+ *      На Linux аналог - флаг O_ASYNC в fcntl(F_SETFL).
+ *   3) Обработчик SIGIO НИЧЕГО не печатает (в обработчике нельзя звать
+ *      printf): он только выставляет флаг.
+ *   4) Проснувшись, основной цикл неблокирующими read() вычитывает всё,
+ *      что готово, у всех клиентов сразу.
  *
  * Вариант задания:
  *   - клиент 1 (первый подключившийся): в конце выводится, СКОЛЬКО символов
- *     переведено в верхний регистр (только реально изменённые, т.е. строчные);
+ *     переведено в верхний регистр (только реально изменённые - строчные);
  *   - клиент 2 (второй подключившийся): в конце выводится ВРЕМЯ перевода
  *     (ЧЧ:ММ:СС.ммм);
  *   - остальные - как клиент 1.
- *
- * Этот файл - сервер.
  * ==========================================================================*/
 
-#include <sys/types.h>    /* ssize_t, time_t                              */
-#include <sys/socket.h>   /* socket, bind, listen, accept, AF_UNIX        */
-#include <sys/un.h>       /* struct sockaddr_un                           */
-#include <aio.h>          /* struct aiocb, aio_read, aio_error, aio_return, aio_cancel */
-#include <fcntl.h>        /* fcntl, F_SETFL, O_NONBLOCK                   */
-#include <stdio.h>        /* printf, perror                               */
-#include <stdlib.h>       /* exit                                         */
-#include <unistd.h>       /* close, unlink, usleep                        */
-#include <ctype.h>        /* toupper                                      */
-#include <string.h>       /* memset, strncpy                              */
-#include <errno.h>        /* errno, EINPROGRESS                           */
-#include <signal.h>       /* signal, SIGINT, SIGTERM                      */
-#include <time.h>         /* clock_gettime, localtime, strftime           */
+#include <sys/types.h>    /* ssize_t, time_t                             */
+#include <sys/socket.h>   /* socket, bind, listen, accept, AF_UNIX       */
+#include <sys/un.h>       /* struct sockaddr_un                          */
+#include <fcntl.h>        /* fcntl, F_SETOWN, F_SETFL, O_NONBLOCK        */
+#include <stdio.h>        /* printf, perror, putchar                     */
+#include <stdlib.h>       /* exit                                        */
+#include <unistd.h>       /* read, close, unlink, usleep, getpid         */
+#include <ctype.h>        /* toupper                                     */
+#include <string.h>       /* memset, strncpy                             */
+#include <errno.h>        /* errno, EAGAIN, EINTR                        */
+#include <signal.h>       /* signal, sigaction, SIGIO, SIGINT, SIGTERM   */
+#include <time.h>         /* clock_gettime, localtime, strftime          */
+#ifdef __sun
+#include <sys/ioctl.h>    /* ioctl                                       */
+#include <stropts.h>      /* I_SETSIG, S_INPUT, S_RDNORM, S_HANGUP       */
+#endif
 
-#define SOCKET_PATH   "my_socket"   /* путь к файлу сокета            */
-#define MAX_CLIENTS   20            /* сколько клиентов обслуживаем   */
-#define READ_SIZE     1             /* читаем по одному байту за раз  */
+#define SOCKET_PATH "my_socket"   /* путь к файлу сокета            */
+#define MAX_CLIENTS 20            /* сколько клиентов обслуживаем   */
+#define BUFFER_SIZE 1024          /* сколько читаем за один read    */
 
-/* Один клиент: дескриптор, управляющий блок AIO, байт-приёмник и флаги */
+/* Состояние одного клиента */
 struct client {
-    int          fd;            /* дескриптор; -1 - слот свободен          */
-    struct aiocb cb;            /* блок управления асинхронной операцией   */
-    char         byte;          /* куда aio_read положит прочитанный байт  */
-    int          active;        /* 1 - операция запущена, клиент обслуживается */
-    int          id;            /* номер: 1, 2, 3... по порядку подключения */
+    int fd;                     /* дескриптор; -1 - слот свободен          */
+    int id;                     /* номер: 1, 2, 3... по порядку подключения */
     unsigned long converted;    /* сколько символов реально сменили регистр */
     struct timespec conv_time;  /* время последнего перевода               */
-    int          has_conv_time; /* 1 - была хотя бы одна замена регистра   */
+    int has_conv_time;          /* 1 - была хотя бы одна замена регистра   */
+    int at_line_start;          /* последний выведенный символ - '\n'?     */
 };
 
-/* Таблица статическая: aiocb должен жить всё время, пока операция идёт */
 static struct client clients[MAX_CLIENTS];
 
 /* Номер для следующего подключившегося */
 static int next_id = 1;
 
-/* Последний напечатанный символ был '\n'? Нужно, чтобы отчёт начинался
-   с новой строки, даже если клиент не закончил её переводом строки */
-static int at_line_start = 1;
+/* Флаг "пришёл SIGIO". Тип sig_atomic_t безопасен для записи в обработчике */
+static volatile sig_atomic_t got_signal = 0;
 
-/* Отметка времени [ЧЧ:ММ:СС.ммм] перед порцией вывода */
+/* ----------------------------------------------------------------------------
+ * Обработчик SIGIO: только флаг. Печатать и делать malloc/printf здесь нельзя.
+ * --------------------------------------------------------------------------*/
+static void on_sigio(int sig) {
+    (void)sig;
+    got_signal = 1;
+}
+
+/* ----------------------------------------------------------------------------
+ * Перевод сокета в асинхронный режим.
+ * Возвращает:
+ *    0 - всё включено (неблокирующий режим + SIGIO);
+ *    1 - включён только неблокирующий режим (сигналы не поддерживаются,
+ *        сервер продолжит работать опросом - данные не потеряются);
+ *   -1 - не удалось перевести сокет в неблокирующий режим.
+ * --------------------------------------------------------------------------*/
+static int make_async(int fd) {
+    int flags;
+
+    flags = fcntl(fd, F_GETFL);
+    if (flags == -1) {
+        return -1;
+    }
+
+    /* O_NONBLOCK - read не должен зависать в основном цикле.
+       На Linux ещё и O_ASYNC включает SIGIO (на illumos O_ASYNC нет -
+       там работают через I_SETSIG ниже) */
+    flags |= O_NONBLOCK;
+#ifdef O_ASYNC
+    flags |= O_ASYNC;
+#endif
+    if (fcntl(fd, F_SETFL, flags) == -1) {
+        return -1;      /* без неблокирующего режима работать нельзя */
+    }
+
+    /* Кому посылать сигнал - этому процессу */
+    if (fcntl(fd, F_SETOWN, getpid()) == -1) {
+        return 1;
+    }
+
+#ifdef I_SETSIG
+    /* illumos/Solaris: сокет - это STREAMS-устройство, события
+       подписываются ioctl. S_INPUT/S_RDNORM - пришли данные,
+       S_HANGUP - собеседник закрыл соединение */
+    if (ioctl(fd, I_SETSIG, S_INPUT | S_RDNORM | S_HANGUP) == -1) {
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+/* ----------------------------------------------------------------------------
+ * Печать отметки времени [ЧЧ:ММ:СС.ммм]
+ * --------------------------------------------------------------------------*/
 static void print_time_at(const struct timespec *ts) {
     char time_buf[64];
     time_t sec = ts->tv_sec;
@@ -71,7 +132,7 @@ static void print_time(void) {
     print_time_at(&ts);
 }
 
-/* Печать только времени, без скобок */
+/* Только время, без скобок */
 static void print_clock_at(const struct timespec *ts) {
     char time_buf[64];
     time_t sec = ts->tv_sec;
@@ -79,21 +140,43 @@ static void print_clock_at(const struct timespec *ts) {
     printf("%s.%03ld", time_buf, ts->tv_nsec / 1000000);
 }
 
-/* Итоговый отчёт по клиенту перед закрытием соединения:
-   клиент 1 - счётчик переведённых символов, клиент 2 - время перевода */
-static void print_report(struct client *cl) {
+/* ----------------------------------------------------------------------------
+ * Печать порции данных в верхнем регистре + подсчёт изменённых символов.
+ * --------------------------------------------------------------------------*/
+static void print_chunk(struct client *cl, const char *buf, ssize_t n) {
+    for (ssize_t k = 0; k < n; k++) {
+        char u = (char)toupper((unsigned char)buf[k]);
+
+        if (u != buf[k]) {          /* была строчная буква - регистр сменился */
+            cl->converted++;
+            clock_gettime(CLOCK_REALTIME, &cl->conv_time);
+            cl->has_conv_time = 1;
+        }
+
+        putchar(u);
+        cl->at_line_start = (u == '\n');
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * Итоговый отчёт по клиенту перед закрытием его соединения:
+ *   клиент 1 - сколько символов переведено в верхний регистр;
+ *   клиент 2 - время перевода;
+ *   остальные - как клиент 1.
+ * --------------------------------------------------------------------------*/
+static void report(struct client *cl) {
     struct timespec now;
 
-    if (!at_line_start) {   /* отчёт - с новой строки */
+    if (!cl->at_line_start) {   /* отчёт - с новой строки */
         putchar('\n');
-        at_line_start = 1;
+        cl->at_line_start = 1;
     }
 
     print_time();
 
     if (cl->id == 2) {
         const struct timespec *ts = &cl->conv_time;
-        if (!cl->has_conv_time) {
+        if (!cl->has_conv_time) {   /* переводить было нечего */
             clock_gettime(CLOCK_REALTIME, &now);
             ts = &now;
         }
@@ -104,16 +187,19 @@ static void print_report(struct client *cl) {
         printf("[Client %d] переведено в верхний регистр: %lu символов\n",
                cl->id, cl->converted);
     }
+
+    fflush(stdout);   /* чтобы отчёт сразу был виден на экране */
 }
 
-/* Обработчик SIGINT/SIGTERM: аккуратно свернуть работу.
-   Отменяем незавершённые AIO-операции, закрываем сокеты, удаляем файл
-   сокета - иначе после Ctrl-C он останется и следующий bind упадёт */
+/* ----------------------------------------------------------------------------
+ * Обработчик SIGINT/SIGTERM: аккуратно свернуть работу.
+ * Закрываем сокеты и удаляем файл сокета - иначе после Ctrl-C он останется
+ * и следующий bind упадёт с EADDRINUSE.
+ * --------------------------------------------------------------------------*/
 static void cleanup(int sig) {
     (void)sig;
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].fd != -1) {
-            aio_cancel(clients[i].fd, NULL);
             close(clients[i].fd);
         }
     }
@@ -124,11 +210,13 @@ static void cleanup(int sig) {
 int main(void) {
     int listen_fd, new_fd;
     struct sockaddr_un addr;
-    int slot;   /* индекс свободного слота под нового клиента */
+    int slot;
+    char buf[BUFFER_SIZE];
 
-    /* Перехватываем сигналы завершения, чтобы убрать файл сокета */
+    /* SIGINT/SIGTERM - уборка; SIGIO - "на сокете есть данные" */
     signal(SIGINT,  cleanup);
     signal(SIGTERM, cleanup);
+    signal(SIGIO,   on_sigio);
 
     /* 1. Сокет, привязка к файлу my_socket, режим прослушивания */
     listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -144,102 +232,92 @@ int main(void) {
     }
     if (listen(listen_fd, 10) == -1) { perror("listen"); exit(1); }
 
-    /* 2. Неблокирующий accept: очередь пуста -> сразу -1/EAGAIN */
-    fcntl(listen_fd, F_SETFL, O_NONBLOCK);
+    /* 2. Асинхронный режим для слушающего сокета: SIGIO придёт и при
+       новом подключении */
+    {
+        int arc = make_async(listen_fd);
+        if (arc < 0) {
+            perror("make_async(listen)");
+            exit(1);
+        }
+        if (arc > 0) {
+            fprintf(stderr, "warning: SIGIO не включён, работаем опросом\n");
+        }
+    }
 
-    printf("Task 32 server (POSIX AIO) running...\n");
+    printf("Task 32 server (async I/O + SIGIO) running...\n");
+    fflush(stdout);
 
     /* 3. Все слоты свободны */
     for (int i = 0; i < MAX_CLIENTS; i++) {
         clients[i].fd = -1;
-        clients[i].active = 0;
         clients[i].id = 0;
         clients[i].converted = 0;
         clients[i].has_conv_time = 0;
+        clients[i].at_line_start = 1;
     }
 
-    /* 4. Основной цикл: принимаем всех, кто пришёл, и проверяем,
-       какие асинхронные чтения уже завершились */
+    /* 4. Основной цикл. Ждать "кто готов" не нужно: ядро само присылает
+       SIGIO, и после этого мы вычитываем всё готовое */
     while (1) {
-        /* Выгребаем ВСЕ ожидающие соединения, пока accept возвращает
-           дескриптор. -1 означает «очередь пуста» (EAGAIN) */
+        got_signal = 0;
+
+        /* Принимаем все новые соединения (accept неблокирующий: когда
+           очередь пуста, он сразу возвращает -1 с EAGAIN) */
         while ((new_fd = accept(listen_fd, NULL, NULL)) != -1) {
-            /* Ищем свободный слот; все заняты - соединение отклоняем */
             for (slot = 0; slot < MAX_CLIENTS; slot++)
                 if (clients[slot].fd == -1) break;
+
             if (slot == MAX_CLIENTS) { close(new_fd); continue; }
 
-            clients[slot].fd          = new_fd;
-            clients[slot].active      = 1;
-            clients[slot].id          = next_id++;   /* 1, 2, 3... */
-            clients[slot].converted   = 0;
+            clients[slot].fd            = new_fd;
+            clients[slot].id            = next_id++;
+            clients[slot].converted     = 0;
             clients[slot].has_conv_time = 0;
+            clients[slot].at_line_start = 1;
 
-            /* Готовим блок управления: откуда читать (aio_fildes), куда
-               положить байт (aio_buf) и сколько байт (aio_nbytes).
-               memset обязателен - в структуре есть служебные поля */
-            memset(&clients[slot].cb, 0, sizeof(struct aiocb));
-            clients[slot].cb.aio_fildes = new_fd;
-            clients[slot].cb.aio_buf    = &clients[slot].byte;
-            clients[slot].cb.aio_nbytes = READ_SIZE;
-
-            /* Запуск асинхронного чтения: возвращает управление сразу,
-               не дожидаясь данных. Ошибка - отменяем подключение */
-            if (aio_read(&clients[slot].cb) == -1) {
-                perror("aio_read");
+            /* И для клиентского сокета включаем асинхронный режим */
+            if (make_async(new_fd) < 0) {
+                perror("make_async(client)");
                 close(new_fd);
                 clients[slot].fd = -1;
-                clients[slot].active = 0;
             }
         }
 
-        /* Проверяем, что успело завершиться у уже подключённых клиентов */
+        /* Читаем всё, что уже пришло. Каждый клиент читается до EAGAIN,
+           поэтому ни один не задерживает остальных */
         for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (!clients[i].active) continue;
+            if (clients[i].fd == -1) continue;
 
-            /* aio_error: EINPROGRESS - операция ещё идёт, 0 - успех,
-               иначе код ошибки */
-            int err = aio_error(&clients[i].cb);
-            if (err == EINPROGRESS) continue;
+            for (;;) {
+                ssize_t n = read(clients[i].fd, buf, sizeof(buf));
 
-            /* aio_return: сколько байт прочитано, 0 - конец файла
-               (клиент закрыл соединение), -1 - ошибка */
-            ssize_t ret = aio_return(&clients[i].cb);
-
-            if (ret == 1) {
-                /* Пришёл один байт: переводим в верхний регистр и печатаем */
-                char u = (char)toupper((unsigned char)clients[i].byte);
-
-                /* Регистр реально изменился (была строчная буква) - считаем */
-                if (u != clients[i].byte) {
-                    clients[i].converted++;
-                    clock_gettime(CLOCK_REALTIME, &clients[i].conv_time);
-                    clients[i].has_conv_time = 1;
+                if (n > 0) {
+                    print_chunk(&clients[i], buf, n);
+                    continue;               /* может, есть ещё данные */
                 }
-
-                putchar(u);
-                at_line_start = (u == '\n');
-
-                /* Сразу запускаем следующее чтение для этого же клиента */
-                if (aio_read(&clients[i].cb) == -1) {
-                    perror("aio_read");
+                if (n == 0) {
+                    /* Клиент закрыл соединение - отчёт и освобождение слота */
+                    report(&clients[i]);
                     close(clients[i].fd);
                     clients[i].fd = -1;
-                    clients[i].active = 0;
+                    break;
                 }
-            } else {
-                /* ret == 0 - клиент закрыл соединение, ret < 0 - ошибка:
-                   в обоих случаях печатаем отчёт и освобождаем слот */
-                if (ret == 0) print_report(&clients[i]);
+                if (errno == EINTR) continue;   /* прервали сигналом - повтор */
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;  /* данных нет */
+                /* настоящая ошибка чтения */
+                perror("read");
                 close(clients[i].fd);
                 clients[i].fd = -1;
-                clients[i].active = 0;
+                break;
             }
         }
 
-        /* Небольшая пауза, чтобы опрос состояний не занимал процессор
-           на 100 %: 1 мс - компромисс между отзывчивостью и нагрузкой */
-        usleep(1000);
+        /* Если сигнал не пришёл - короткий сон, чтобы не занимать процессор
+           на 100 %. 1 мс: данные всё равно будут прочитаны сразу же */
+        if (!got_signal) {
+            usleep(1000);
+        }
     }
     return 0;
 }
