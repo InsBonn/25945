@@ -207,16 +207,49 @@ static void cleanup(int sig) {
     exit(0);
 }
 
+/* ----------------------------------------------------------------------------
+ * Установка обработчиков сигналов.
+ *
+ * ВАЖНО: здесь используется sigaction, а НЕ signal.
+ * На Solaris/illumos signal() ставит "одноразовый" обработчик: после первого
+ * сигнала диспозиция сбрасывается на SIG_DFL, а у SIGPOLL (он же SIGIO)
+ * действие по умолчанию - завершить процесс. Именно поэтому сервер умирал
+ * с сообщением "Pollable Event" при первом же SIGIO. sigaction оставляет
+ * обработчик установленным навсегда.
+ * --------------------------------------------------------------------------*/
+static void install_handlers(void) {
+    struct sigaction sa;
+
+    /* SIGIO (= SIGPOLL): "на сокете есть данные" */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigio;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;          /* системные вызовы не прерывать */
+    if (sigaction(SIGIO, &sa, NULL) == -1) {
+        perror("sigaction(SIGIO)");
+    }
+
+    /* SIGINT/SIGTERM: аккуратная уборка (закрыть сокеты, убрать файл) */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cleanup;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* Запись в сокет, который клиент уже закрыл, не должна убивать процесс */
+    signal(SIGPIPE, SIG_IGN);
+}
+
 int main(void) {
     int listen_fd, new_fd;
     struct sockaddr_un addr;
     int slot;
     char buf[BUFFER_SIZE];
 
-    /* SIGINT/SIGTERM - уборка; SIGIO - "на сокете есть данные" */
-    signal(SIGINT,  cleanup);
-    signal(SIGTERM, cleanup);
-    signal(SIGIO,   on_sigio);
+    /* SIGINT/SIGTERM - уборка; SIGIO - "на сокете есть данные".
+       Постоянные обработчики ставим через sigaction (см. install_handlers) */
+    install_handlers();
 
     /* 1. Сокет, привязка к файлу my_socket, режим прослушивания */
     listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
